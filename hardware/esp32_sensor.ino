@@ -1,288 +1,200 @@
-#include <WiFi.h>
-#include <HTTPClient.h>
+#include <Servo.h>
+#include <Wire.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h>
 
-// HC-SR04 wiring
-#define TRIG_PIN 5
-#define ECHO_PIN 18
+const byte entryTrigPin = 7;
+const byte entryEchoPin = 8;
+const byte wetTrigPin = 2;
+const byte wetEchoPin = 3;
+const byte dryTrigPin = 4;
+const byte dryEchoPin = 5;
+const byte rainPin = A0;
+const byte servoPin = 6;
 
-// Replace with actual measurements of your bin.
-const float BIN_EMPTY_DISTANCE_CM = 30.0;
-const float BIN_FULL_DISTANCE_CM = 3.0;
+// Angles from the sketch you pasted.
+const int centerAngle = 40;
+const int wetAngle = 95;
+const int dryAngle = 0;
+const int moistureThreshold = 500;
 
-const float SOUND_SPEED_CM_US = 0.0343;
+const float entryThresholdCm = 15.0f;
+const float emptyDistanceCm = 20.0f;
+const float fullDistanceCm = 3.0f;
 
-// Configure these locally. Never commit real credentials.
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+Servo myServo;
+hd44780_I2Cexp lcd;
 
-// Replace with the laptop's IPv4 address.
-const char* SERVER_URL =
-    "http://192.168.1.5:5000/api/bin";
+bool lcdReady = false;
+bool entryHandled = false;
 
-unsigned long lastReconnectAttempt = 0;
+void setupUltrasonic(byte trigPin, byte echoPin) {
+  pinMode(trigPin, OUTPUT);
+  digitalWrite(trigPin, LOW);
+  pinMode(echoPin, INPUT);
+}
 
-float readDistanceOnce() {
-  digitalWrite(TRIG_PIN, LOW);
+float readDistanceCm(byte trigPin, byte echoPin) {
+  digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
-
-  digitalWrite(TRIG_PIN, HIGH);
+  digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
+  digitalWrite(trigPin, LOW);
 
-  unsigned long duration =
-      pulseIn(ECHO_PIN, HIGH, 30000UL);
+  unsigned long duration = pulseIn(echoPin, HIGH, 30000UL);
 
   if (duration == 0) {
-    return -1.0;
+    return -1.0f;
   }
 
-  float distance =
-      (duration * SOUND_SPEED_CM_US) / 2.0;
-
-  if (distance < 2.0 || distance > 400.0) {
-    return -1.0;
-  }
-
-  return distance;
+  return duration * 0.0343f / 2.0f;
 }
 
-float readMedianDistance() {
-  float readings[5];
-  int count = 0;
+int readFillPercent(byte trigPin, byte echoPin) {
+  float distanceCm = readDistanceCm(trigPin, echoPin);
 
-  for (int i = 0; i < 5; i++) {
-    float value = readDistanceOnce();
-
-    if (value >= 2.0 && value <= 400.0) {
-      readings[count++] = value;
-    }
-
-    delay(60);
+  if (distanceCm < 0.0f) {
+    return -1;
   }
 
-  // Require at least 3 valid readings.
-  if (count < 3) {
-    return -1.0;
+  if (distanceCm <= fullDistanceCm) {
+    return 100;
   }
 
-  // Sort valid readings.
-  for (int i = 0; i < count - 1; i++) {
-    for (int j = i + 1; j < count; j++) {
-      if (readings[j] < readings[i]) {
-        float temp = readings[i];
-        readings[i] = readings[j];
-        readings[j] = temp;
-      }
-    }
-  }
+  float fill = 100.0f * (emptyDistanceCm - distanceCm)
+             / (emptyDistanceCm - fullDistanceCm);
 
-  return readings[count / 2];
+  return (int)constrain(fill, 0.0f, 99.0f);
 }
 
-float calculateFillPercent(float distance) {
-  float fill =
-      (BIN_EMPTY_DISTANCE_CM - distance) /
-      (BIN_EMPTY_DISTANCE_CM - BIN_FULL_DISTANCE_CM)
-      * 100.0;
+void printBinToSerial(const char* name, int fillPercent) {
+  Serial.print(name);
+  Serial.print(" bin: ");
 
-  return constrain(fill, 0.0, 100.0);
-}
-
-const char* getBinStatus(float fill) {
-  if (fill >= 80.0) return "FULL";
-  if (fill >= 60.0) return "HIGH";
-  if (fill >= 30.0) return "MEDIUM";
-  return "LOW";
-}
-
-void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) {
+  if (fillPercent < 0) {
+    Serial.println("Level unavailable (no echo)");
     return;
   }
 
-  if (millis() - lastReconnectAttempt < 10000UL) {
-    return;
+  Serial.print(fillPercent);
+  Serial.print("% full");
+
+  if (fillPercent == 100) {
+    Serial.print("  WARNING: EMPTY THIS BIN");
   }
 
-  lastReconnectAttempt = millis();
-
-  Serial.println("Connecting to Wi-Fi...");
-  WiFi.disconnect();
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.println();
 }
 
-void sendToDashboard(float distance, float fill) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi unavailable; upload skipped.");
+void printBinToLcd(byte row, const char* name, int fillPercent) {
+  lcd.setCursor(0, row);
+  lcd.print(name);
+  lcd.print(": ");
+
+  if (fillPercent < 0) {
+    lcd.print("No echo");
     return;
   }
 
-  WiFiClient client;
-  HTTPClient http;
+  lcd.print(fillPercent);
+  lcd.print('%');
 
-  http.setTimeout(3000);
+  if (fillPercent == 100) {
+    lcd.print(" FULL!");
+  }
+}
 
-  if (!http.begin(client, SERVER_URL)) {
-    Serial.println("Could not initialize HTTP client.");
+void showStatus(const char* firstLine, const char* secondLine) {
+  if (!lcdReady) {
     return;
   }
 
-  http.addHeader("Content-Type", "application/json");
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(firstLine);
+  lcd.setCursor(0, 1);
+  lcd.print(secondLine);
+}
 
-  String body =
-      "{\"distance_cm\":" + String(distance, 1) +
-      ",\"fill_percent\":" + String(fill, 1) + "}";
+void reportStorageLevels() {
+  int wetFill = readFillPercent(wetTrigPin, wetEchoPin);
+  delay(70);  // Give echoes time to fade before triggering another sensor.
+  int dryFill = readFillPercent(dryTrigPin, dryEchoPin);
+  delay(70);  // Leave a gap before the next entry sensor reading.
 
-  int responseCode = http.POST(body);
+  printBinToSerial("Wet", wetFill);
+  printBinToSerial("Dry", dryFill);
+  Serial.println();
 
-  Serial.print("HTTP response: ");
-  Serial.println(responseCode);
+  if (lcdReady) {
+    lcd.clear();
+    printBinToLcd(0, "Wet", wetFill);
+    printBinToLcd(1, "Dry", dryFill);
+  }
+}
 
-  if (responseCode > 0) {
-    Serial.println(http.getString());
+void setup() {
+  Serial.begin(9600);
+
+  setupUltrasonic(entryTrigPin, entryEchoPin);
+  setupUltrasonic(wetTrigPin, wetEchoPin);
+  setupUltrasonic(dryTrigPin, dryEchoPin);
+
+  myServo.attach(servoPin);
+  myServo.write(centerAngle);
+
+  int lcdStatus = lcd.begin(16, 2);
+  lcdReady = (lcdStatus == 0);
+
+  if (lcdReady) {
+    lcd.backlight();
   } else {
-    Serial.println(http.errorToString(responseCode));
+    Serial.print("LCD initialization failed. Status: ");
+    Serial.println(lcdStatus);
   }
 
-  http.end();
-}
-
-void setup() {
-  Serial.begin(115200);
-
-  pinMode(TRIG_PIN, OUTPUT);
-  pinMode(ECHO_PIN, INPUT);
-  digitalWrite(TRIG_PIN, LOW);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  Serial.println("Smart Waste Bin starting...");
+  delay(700);
+  Serial.println("Initial storage levels:");
+  reportStorageLevels();
 }
 
 void loop() {
-  connectWiFi();
+  float entryDistanceCm = readDistanceCm(entryTrigPin, entryEchoPin);
 
-  float distance = readMedianDistance();
-
-  if (distance < 0) {
-    Serial.println("ERROR: Insufficient valid readings.");
-    delay(2000);
+  if (entryDistanceCm < 0.0f || entryDistanceCm >= entryThresholdCm) {
+    entryHandled = false;
+    delay(100);
     return;
   }
 
-  float fill = calculateFillPercent(distance);
-
-  Serial.printf("Distance: %.1f cm\n", distance);
-  Serial.printf("Fill level: %.1f%%\n", fill);
-  Serial.printf("Status: %s\n", getBinStatus(fill));
-
-  sendToDashboard(distance, fill);
-
-  Serial.println("--------------------------");
-  delay(5000);
-}
-
-
-#include <WiFi.h>
-#include <HTTPClient.h>
-
-#define TRIG_PIN 5
-#define ECHO_PIN 18
-
-const float BIN_EMPTY_DISTANCE_CM = 30.0;
-const float BIN_FULL_DISTANCE_CM = 3.0;
-
-// Apne Wi-Fi details yahan locally enter karo.
-// Real credentials ko GitHub par commit mat karna.
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-
-// Isse apne laptop ke Wi-Fi IPv4 address se replace karo.
-const char* SERVER_URL = "http://192.168.1.5:5000/api/bin";
-
-float readDistance() {
-  digitalWrite(TRIG_PIN, LOW);
-  delayMicroseconds(2);
-
-  digitalWrite(TRIG_PIN, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000UL);
-
-  if (duration == 0) return -1;
-
-  float distance = duration * 0.0343 / 2.0;
-
-  if (distance < 2 || distance > 400) return -1;
-  return distance;
-}
-
-float calculateFill(float distance) {
-  float fill =
-      (BIN_EMPTY_DISTANCE_CM - distance) /
-      (BIN_EMPTY_DISTANCE_CM - BIN_FULL_DISTANCE_CM) * 100.0;
-
-  return constrain(fill, 0.0, 100.0);
-}
-
-const char* getStatus(float fill) {
-  if (fill >= 80) return "FULL";
-  if (fill >= 60) return "HIGH";
-  if (fill >= 30) return "MEDIUM";
-  return "LOW";
-}
-
-void setup() {
-  Serial.begin(115200);
-
-  pinMode(TRIG_PIN, OUTPUT);
-  pinMode(ECHO_PIN, INPUT);
-  digitalWrite(TRIG_PIN, LOW);
-
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  Serial.println("Smart Waste Bin starting...");
-}
-
-void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Waiting for Wi-Fi...");
-    delay(2000);
+  if (entryHandled) {
+    delay(100);
     return;
   }
 
-  float distance = readDistance();
+  entryHandled = true;
+  Serial.println("Object detected. Waiting 6 seconds...");
+  showStatus("Object detected", "Waiting 6 sec");
+  delay(6000);
 
-  if (distance < 0) {
-    Serial.println("Invalid sensor reading. Check wiring.");
-    delay(2000);
-    return;
+  int rainValue = analogRead(rainPin);
+  Serial.print("Rain value: ");
+  Serial.println(rainValue);
+
+  if (rainValue < moistureThreshold) {
+    Serial.println("WET -> RIGHT");
+    showStatus("Sorting WET", "Right bin");
+    myServo.write(wetAngle);
+  } else {
+    Serial.println("DRY -> LEFT");
+    showStatus("Sorting DRY", "Left bin");
+    myServo.write(dryAngle);
   }
 
-  float fill = calculateFill(distance);
+  delay(3000);
+  myServo.write(centerAngle);
+  delay(700);  // Let the flap return and the waste settle.
 
-  Serial.printf("Distance: %.1f cm\n", distance);
-  Serial.printf("Fill level: %.1f%%\n", fill);
-  Serial.printf("Status: %s\n", getStatus(fill));
-
-  WiFiClient client;
-  HTTPClient http;
-
-  if (http.begin(client, SERVER_URL)) {
-    http.setTimeout(3000);
-    http.addHeader("Content-Type", "application/json");
-
-    String body = "{\"distance_cm\":" + String(distance, 1) +
-                  ",\"fill_percent\":" + String(fill, 1) + "}";
-
-    int response = http.POST(body);
-    Serial.printf("Dashboard HTTP response: %d\n", response);
-
-    http.end();
-  }
-
-  Serial.println("----------------------");
-  delay(5000);
+  Serial.println("Storage levels after entry:");
+  reportStorageLevels();
 }
